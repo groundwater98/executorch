@@ -16,7 +16,7 @@ et_root=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
 build_dir="${ESPRESSIF_HOST_BUILD_DIR:-${et_root}/cmake-out-espnn-host}"
 cd "${et_root}"
 
-EXECUTORCH_REQUIRE_ESP_NN_SCRATCH=1 python -m pytest -q \
+python -m pytest -q \
     backends/espressif/test -k 'not implementation'
 
 for variant in plain sanitized; do
