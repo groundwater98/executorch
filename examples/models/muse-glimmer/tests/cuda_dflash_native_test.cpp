@@ -17,6 +17,7 @@
 #include <array>
 #include <cstdlib>
 #include <cstring>
+#include <map>
 #include <numeric>
 #include <utility>
 
@@ -196,9 +197,13 @@ class FixtureModule final : public Module {
   }
   std::array<int, 4> rejected{15, 15, 15, 15};
   bool fail_target_sampler = false;
+  // Uniform logits for every row, so sampled tokens depend only on the noise.
+  bool flat = false;
+  std::map<std::string, int> calls;
   rt::Result<std::vector<rt::EValue>> execute(
       const std::string& name,
       const std::vector<rt::EValue>& inputs) override {
+    ++calls[name];
     auto actual = Module::execute(name, inputs);
     if (!actual.ok()) {
       return actual.error();
@@ -232,7 +237,7 @@ class FixtureModule final : public Module {
     const auto& selector = inputs[target_output_ ? 2 : 0].toTensor();
     // Draft tokens are [owners, block]; every draft query row returns logits.
     const int rows = target_output_ ? selector.numel() : tokens.numel();
-    std::vector<float> logits(rows * 256, -100.0f);
+    std::vector<float> logits(rows * 256, flat ? 0.0f : -100.0f);
     const int context = target_output_ ? 0 : inputs[1].toTensor().size(1);
     for (int row = 0; row < rows; ++row) {
       const int position = target_output_
@@ -242,7 +247,9 @@ class FixtureModule final : public Module {
       if (!target_output_ && row % 16 == rejected[row / 16] + 1) {
         token += 100;
       }
-      logits[row * 256 + token] = 100.0f;
+      if (!flat) {
+        logits[row * 256 + token] = 100.0f;
+      }
     }
     logits_ = device_tensor(
         logits.data(),
@@ -439,6 +446,75 @@ TEST(CudaDFlash2Native, PackedGreedyMatchesTargetOnly) {
   }
 }
 
+// A coupled session's tokens derive only from its seed, positions and target
+// logits, so draft counts and packing, which change acceptance, must not
+// change them. This fixture's logits have no near-ties across verify widths.
+TEST(CudaDFlash2Native, CoupledSamplingIgnoresDraftCountAndPacking) {
+  const char* dir = std::getenv("ET_MUSE_DFLASH2_TINY_DIR");
+  if (!dir || !*dir) {
+    GTEST_SKIP() << "Set ET_MUSE_DFLASH2_TINY_DIR to the --dflash2 fixture";
+  }
+  rt::runtime_init();
+  const std::vector<Tokens> prompts{{1, 7, 2}, {5, 2, 9, 11, 6, 4}};
+  auto generate =
+      [&](int n_draft, bool packed, std::vector<Tokens>& generated) {
+        auto backend = create_dflash2_fixture(dir, n_draft);
+        ASSERT_TRUE(backend.ok());
+        auto& executor = static_cast<DFlash&>(*backend.get().executor);
+        ASSERT_TRUE(executor.initialize());
+        generated.assign(prompts.size(), {});
+        std::vector<b::SessionId> owners;
+        for (std::size_t i = 0; i < prompts.size(); ++i) {
+          auto owner = executor.open_session();
+          ASSERT_TRUE(owner);
+          owners.push_back(*owner);
+          executor.set_sampling(*owner, {1.0f, 1.0f, 0}, 100 + i);
+        }
+        auto run = [&](std::vector<std::size_t> active) {
+          b::BatchInput batch;
+          for (const auto i : active) {
+            batch.inputs.push_back(input(owners[i], 0, prompts[i]));
+          }
+          while (!batch.inputs.empty()) {
+            b::BatchOutput out;
+            ASSERT_TRUE(executor.execute(batch, out));
+            b::BatchInput next;
+            for (std::size_t row = 0; row < out.outputs.size(); ++row) {
+              const auto owner = batch.inputs[row].sid;
+              const std::size_t i = owner == owners[0] ? 0 : 1;
+              ASSERT_TRUE(out.outputs[row]);
+              auto& seq = generated[i];
+              const auto& tokens = out.outputs[row]->tokens;
+              seq.insert(seq.end(), tokens.begin(), tokens.end());
+              if (seq.size() < 24) {
+                next.inputs.push_back(input(
+                    owner, prompts[i].size() + seq.size() - 1, {seq.back()}));
+              } else {
+                seq.resize(24);
+              }
+            }
+            batch = std::move(next);
+          }
+        };
+        if (packed) {
+          ASSERT_NO_FATAL_FAILURE(run({0, 1}));
+        } else {
+          ASSERT_NO_FATAL_FAILURE(run({0}));
+          ASSERT_NO_FATAL_FAILURE(run({1}));
+        }
+        EXPECT_GT(executor.stats().cycles, 0u);
+      };
+  std::vector<Tokens> expected;
+  ASSERT_NO_FATAL_FAILURE(generate(15, true, expected));
+  for (const auto& [n_draft, packed] :
+       std::vector<std::pair<int, bool>>{{3, true}, {7, false}, {15, false}}) {
+    SCOPED_TRACE(::testing::Message() << n_draft << (packed ? " packed" : ""));
+    std::vector<Tokens> actual;
+    ASSERT_NO_FATAL_FAILURE(generate(n_draft, packed, actual));
+    EXPECT_EQ(actual, expected);
+  }
+}
+
 TEST(CudaDFlash2Native, PackedOwnersCommitDifferentAcceptedPrefixes) {
   const char* dir = std::getenv("ET_MUSE_DFLASH2_TINY_DIR");
   if (!dir || !*dir) {
@@ -595,6 +671,106 @@ TEST_F(CudaDFlashNative, MixedOwnerVerifyParamsSkipOnlyGreedyCoins) {
         : 0.0f;
     EXPECT_EQ(params.back(), correction);
   }
+}
+
+TEST_F(CudaDFlashNative, UnfilteredSamplingCouplesDraftAndVerification) {
+  create();
+  ASSERT_TRUE(executor_);
+  // Fixture logits are one-hot by a margin no Gumbel draw crosses, so sampled
+  // tokens equal the greedy ones under either verifier.
+  for (const bool coupled : {true, false}) {
+    SCOPED_TRACE(coupled);
+    const auto sid = open();
+    executor_->set_sampling(
+        sid,
+        coupled ? b::SamplingParams{1.0f, 1.0f, 0}
+                : b::SamplingParams{0.6f, 0.9f, 0},
+        7);
+    seed(sid, 3);
+    fixture_->rejected.fill(5);
+    fixture_->calls.clear();
+    b::BatchOutput preamble;
+    ASSERT_TRUE(executor_->execute({{input(sid, 3, {1})}}, preamble));
+    ASSERT_TRUE(preamble.outputs[0]);
+    EXPECT_EQ(preamble.outputs[0]->tokens, predictions(3, 7));
+    // The draft always uses dflash_sample; a coupled preamble token does too.
+    EXPECT_EQ(fixture_->calls["dflash_sample"], coupled ? 2 : 1);
+    EXPECT_EQ(fixture_->calls["dflash_verify_gumbel"], coupled ? 1 : 0);
+    EXPECT_EQ(fixture_->calls["dflash_verify"], coupled ? 0 : 1);
+    executor_->close_session(sid);
+  }
+}
+
+TEST_F(CudaDFlashNative, PackedOwnersVerifyByTheirOwnPolicy) {
+  create();
+  ASSERT_TRUE(executor_);
+  // Coupled + filtered, then greedy + coupled. Owners are never moved to
+  // another owner's verifier.
+  const std::array<std::array<b::SamplingParams, 2>, 2> groups{{
+      {b::SamplingParams{1.0f, 1.0f, 0}, b::SamplingParams{0.8f, 0.9f, 0}},
+      {b::SamplingParams{}, b::SamplingParams{0.7f, 1.0f, 0}},
+  }};
+  for (std::size_t group = 0; group < groups.size(); ++group) {
+    SCOPED_TRACE(group);
+    std::array<b::SessionId, 2> owners;
+    for (int owner = 0; owner < 2; ++owner) {
+      owners[owner] = open();
+      executor_->set_sampling(owners[owner], groups[group][owner], 3 + owner);
+      seed(owners[owner], 3 + owner);
+    }
+    fixture_->rejected.fill(4);
+    fixture_->calls.clear();
+    b::BatchOutput out;
+    ASSERT_TRUE(executor_->execute(
+        {{input(owners[0], 3, {1}), input(owners[1], 4, {1})}}, out));
+    ASSERT_TRUE(out.outputs[0] && out.outputs[1]);
+    EXPECT_EQ(out.outputs[0]->tokens, predictions(3, 6));
+    EXPECT_EQ(out.outputs[1]->tokens, predictions(4, 6));
+    EXPECT_EQ(fixture_->calls["dflash_verify_gumbel"], 1);
+    EXPECT_EQ(fixture_->calls["dflash_verify"], group == 0 ? 1 : 0);
+    EXPECT_EQ(fixture_->calls["dflash_verify_argmax"], 0);
+    for (const auto owner : owners) {
+      executor_->close_session(owner);
+    }
+  }
+}
+
+TEST_F(CudaDFlashNative, ArtifactWithoutGumbelSamplersKeepsRejectionSampling) {
+  dir_ += "/no_gumbel";
+  create();
+  ASSERT_TRUE(executor_);
+  const auto sid = open();
+  executor_->set_sampling(sid, {1.0f, 1.0f, 0}, 7);
+  seed(sid, 3);
+  fixture_->rejected.fill(5);
+  fixture_->calls.clear();
+  b::BatchOutput out;
+  ASSERT_TRUE(executor_->execute({{input(sid, 3, {1})}}, out));
+  ASSERT_TRUE(out.outputs[0]);
+  EXPECT_EQ(out.outputs[0]->tokens, predictions(3, 7));
+  EXPECT_EQ(fixture_->calls["dflash_sample"], 0);
+  EXPECT_EQ(fixture_->calls["dflash_verify_gumbel"], 0);
+  EXPECT_EQ(fixture_->calls["dflash_verify"], 1);
+}
+
+TEST_F(CudaDFlashNative, CoupledDraftAndTargetShareEachPositionNoise) {
+  create();
+  ASSERT_TRUE(executor_);
+  const auto sid = open();
+  executor_->set_sampling(sid, {1.0f, 1.0f, 0}, 11);
+  seed(sid, 3);
+  // With identical uniform logits, the draft matches every target sample only
+  // when both read the same position's noise.
+  fixture_->flat = true;
+  const auto before = executor_->stats();
+  b::BatchOutput out;
+  ASSERT_TRUE(executor_->execute({{input(sid, 3, {1})}}, out));
+  ASSERT_TRUE(out.outputs[0]);
+  EXPECT_EQ(out.outputs[0]->tokens.size(), 17);
+  const auto after = executor_->stats();
+  EXPECT_EQ(after.cycles - before.cycles, 1);
+  EXPECT_EQ(after.accepted - before.accepted, 15);
+  EXPECT_EQ(after.bonuses - before.bonuses, 1);
 }
 
 TEST_F(CudaDFlashNative, EveryRejectionPositionAndFullBonus) {

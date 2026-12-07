@@ -10,7 +10,9 @@
     ET_MUSE_DFLASH_TINY_DIR=DIR ctest -R muse_glimmer_cuda_dflash
 
 The original fixture has vocabulary 256, 128 tapped hidden columns, a 16-token
-block, 32-token steps, and four owners. With `--dflash2`, export a quantized
+block, 32-token steps, and four owners; `no_gumbel/` holds the same program
+without the coupled sampling methods, as exported before them. With
+`--dflash2`, export a quantized
 GGUF with the full vocabulary and a controlled model under `controlled/`
 for testing per-owner acceptance. Use `--dflash2 controlled` to export just
 the latter fixture.
@@ -63,6 +65,33 @@ def export(output_dir: Path) -> None:
         max_draft_owners=4,
     )
     print(f"Wrote {output_dir}/model.pte and aoti_cuda_blob.ptd")
+    write_without_gumbel(output_dir)
+
+
+def write_without_gumbel(output_dir: Path) -> None:
+    from executorch.examples.models.muse_glimmer.export.export_dflash import (
+        DFLASH_SAMPLE_METHOD,
+        VERIFY_GUMBEL_METHOD,
+    )
+    from executorch.exir._serialize._program import (
+        deserialize_pte_binary,
+        serialize_pte_binary,
+    )
+
+    pte = deserialize_pte_binary((output_dir / "model.pte").read_bytes())
+    # Renaming keeps the delegate data consistent; the runtime looks methods
+    # up by name.
+    for plan in pte.program.execution_plan:
+        if plan.name in (DFLASH_SAMPLE_METHOD, VERIFY_GUMBEL_METHOD):
+            plan.name = f"unused_{plan.name}"
+    legacy = output_dir / "no_gumbel"
+    legacy.mkdir(exist_ok=True)
+    (legacy / "model.pte").write_bytes(
+        bytes(serialize_pte_binary(pte, extract_delegate_segments=True))
+    )
+    data = legacy / "aoti_cuda_blob.ptd"
+    if not data.is_symlink():
+        data.symlink_to(output_dir.resolve() / "aoti_cuda_blob.ptd")
 
 
 def export_dflash2(output_dir: Path) -> None:

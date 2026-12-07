@@ -12,12 +12,20 @@ import unittest
 import torch
 
 from executorch.examples.models.muse_glimmer.model.dflash_token_sampler import (
+    dflash2_gumbel_scores,
+    DFlash2Sampler,
     DFlashOwnerArgmaxVerifier,
+    DFlashOwnerGumbelVerifier,
     DFlashOwnerVerifier,
+    DFlashSampler,
     DFlashTokenSampler,
+    gumbel_noise,
+    gumbel_scores,
+    sample_rows_gumbel,
     sample_tokens,
     verify_owners,
     verify_owners_greedy,
+    verify_owners_gumbel,
 )
 
 
@@ -150,6 +158,243 @@ class DFlashTokenSamplerTest(unittest.TestCase):
             )
             self.assertEqual(tokens.tolist(), self.logits[:count].argmax(-1).tolist())
             self.assertEqual(probabilities.shape, torch.Size([count, 5]))
+
+
+class GumbelVerifierTest(unittest.TestCase):
+    def test_noise_is_standard_gumbel_and_keyed(self) -> None:
+        tokens = torch.arange(1 << 18)
+        noise = gumbel_noise(torch.tensor(-7), torch.tensor(123), tokens)
+        self.assertTrue(bool(torch.isfinite(noise).all()))
+        self.assertAlmostEqual(float(noise.mean()), 0.5772, delta=0.01)
+        self.assertAlmostEqual(float(noise.var()), math.pi**2 / 6, delta=0.03)
+        uniforms = torch.exp(-torch.exp(-noise))
+        histogram = torch.histc(uniforms, bins=16, min=0.0, max=1.0)
+        self.assertLess(float((histogram / tokens.numel() - 1 / 16).abs().max()), 2e-3)
+        # Hash bits are a bijection of the token; only float32 rounding of
+        # the uniforms can merge values.
+        self.assertGreater(int(noise.unique().numel()), 0.99 * tokens.numel())
+        for seed, position in ((-7, 124), (-6, 123), (1 << 40, 123), (0, 0)):
+            other = gumbel_noise(torch.tensor(seed), torch.tensor(position), tokens)
+            self.assertLess(
+                abs(float(torch.corrcoef(torch.stack([noise, other]))[0, 1])), 0.01
+            )
+        # Seeds whose halves fold to one 32-bit key must still differ.
+        first = gumbel_noise(torch.tensor(0), torch.tensor(5), tokens)
+        second = gumbel_noise(torch.tensor(0x1514E28B7), torch.tensor(5), tokens)
+        self.assertLess(int((first == second).sum()), 4)
+        # Positions whose low-lane keys differ only in low bits must not
+        # permute each other's noise.
+        for position, delta in ((26456, 98138), (811, 0)):
+            first = gumbel_noise(torch.tensor(-7), torch.tensor(0), tokens)
+            second = gumbel_noise(
+                torch.tensor(-7), torch.tensor(position), tokens ^ delta
+            )
+            self.assertLess(int((first == second).sum()), 4)
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
+    def test_compiled_cuda_noise_matches_eager(self) -> None:
+        seed = torch.tensor([[[-(1 << 60) + 3]], [[12345]]])
+        position = torch.tensor([[[7], [70000]]])
+        tokens = torch.arange(202048).view(1, 1, -1)
+        compiled = torch.compile(gumbel_noise, dynamic=False)(
+            seed.cuda(), position.cuda(), tokens.cuda()
+        )
+        eager = gumbel_noise(seed, position, tokens)
+        torch.testing.assert_close(compiled.cpu(), eager, rtol=1e-6, atol=1e-6)
+        self.assertTrue(torch.equal(compiled.argmax(-1).cpu(), eager.argmax(-1)))
+
+    def test_scores_sample_at_extreme_temperatures(self) -> None:
+        seeds = torch.arange(4000).view(-1, 1)
+        noise = gumbel_noise(seeds, torch.tensor(9), torch.arange(2))
+        tied = torch.full((4000, 2), 100.0)
+        # The noise must survive float32 rounding of large tied logits.
+        winners = gumbel_scores(tied, torch.tensor([[1e-7]]), noise).argmax(-1)
+        self.assertAlmostEqual(float(winners.float().mean()), 0.5, delta=0.03)
+        spread = torch.tensor([[0.0, 30.0]]).expand(4000, 2)
+        huge = gumbel_scores(spread, torch.tensor([[3e38]]), noise)
+        self.assertTrue(bool(torch.isfinite(huge).all()))
+        self.assertAlmostEqual(float(huge.argmax(-1).float().mean()), 0.5, delta=0.03)
+        torch.testing.assert_close(
+            gumbel_scores(spread, torch.tensor([[0.0]]), noise), spread.float()
+        )
+
+    def test_zero_temperature_is_greedy(self) -> None:
+        generator = torch.Generator().manual_seed(0)
+        logits = torch.randn(4, 16, 32, generator=generator)
+        candidates = torch.randint(0, 32, (4, 16), generator=generator)
+        candidates[2, 1:] = logits[2, :-1].argmax(-1)
+        keys = torch.tensor([[3, 10], [-4, 0], [5, 7], [6, 1 << 33]])
+        torch.testing.assert_close(
+            verify_owners_gumbel(logits, candidates, torch.zeros(4), keys),
+            verify_owners_greedy(logits, candidates),
+        )
+        rows = logits.reshape(-1, 32)
+        row_keys = torch.stack([torch.full((64,), 3), torch.arange(64)], 1)
+        torch.testing.assert_close(
+            sample_rows_gumbel(rows, torch.zeros(64), row_keys), rows.argmax(-1)
+        )
+
+    def test_rows_and_verifier_share_each_position_sample(self) -> None:
+        generator = torch.Generator().manual_seed(1)
+        logits = torch.randn(3, 8, 50, generator=generator) * 2
+        temperature = torch.tensor([0.3, 0.7, 1.0])
+        keys = torch.tensor([[11, 40], [12, 0], [13, 99]])
+        positions = keys[:, 1:] + torch.arange(8)
+        row_keys = torch.stack(
+            [keys[:, :1].expand(3, 8).reshape(-1), positions.reshape(-1)], 1
+        )
+        sampled = sample_rows_gumbel(
+            logits.reshape(-1, 50), temperature.repeat_interleave(8), row_keys
+        ).view(3, 8)
+        candidates = torch.cat([torch.zeros(3, 1, dtype=torch.long), sampled[:, :7]], 1)
+        result = verify_owners_gumbel(logits, candidates, temperature, keys)
+        self.assertEqual(result.tolist(), [[7, int(s)] for s in sampled[:, 7]])
+
+    def test_dflash2_scores_take_each_candidate_noise(self) -> None:
+        ids = torch.tensor([[[4, 9, 2], [7, 1, 3]]])
+        scores = torch.randn(1, 2, 3, 3)
+        keys = torch.tensor([[5, 20]])
+        unchanged = dflash2_gumbel_scores(ids, scores, torch.zeros(1), keys)
+        torch.testing.assert_close(unchanged, scores)
+        perturbed = dflash2_gumbel_scores(ids, scores, torch.tensor([0.5]), keys)
+        noise = gumbel_noise(torch.tensor(5), torch.tensor([[20], [21]]), ids[0])
+        expected = (scores - scores.amax(-1, keepdim=True)) / 0.5 + noise.view(
+            1, 2, 1, 3
+        )
+        torch.testing.assert_close(perturbed, expected)
+
+    def test_speculative_generation_samples_the_target_exactly(self) -> None:
+        # A Markov target and a mismatched draft. Rejections reuse the noise of
+        # discarded rows; the generated sequences must still follow the target.
+        vocab, proposals, length, sessions, temperature = 4, 3, 3, 40000, 0.8
+        generator = torch.Generator().manual_seed(2)
+        target = torch.randn(vocab, vocab, generator=generator) * 1.5
+        draft = target + torch.randn(vocab, vocab, generator=generator)
+        seeds = torch.randint(-(1 << 62), 1 << 62, (sessions,), generator=generator)
+        sequences = torch.zeros(sessions, length + proposals + 1, dtype=torch.long)
+        produced = torch.zeros(sessions, dtype=torch.long)
+        accepted = 0
+        while bool((produced < length).any()):
+            rows = torch.nonzero(produced < length).squeeze(1)
+            start = produced[rows]
+            candidates = [sequences[rows, start]]
+            for step in range(proposals):
+                noise = gumbel_noise(
+                    seeds[rows].view(-1, 1),
+                    (start + 1 + step).view(-1, 1),
+                    torch.arange(vocab).view(1, -1),
+                )
+                candidates.append(
+                    gumbel_scores(
+                        draft[candidates[-1]], torch.tensor([[temperature]]), noise
+                    ).argmax(-1)
+                )
+            candidates = torch.stack(candidates, 1)
+            result = verify_owners_gumbel(
+                target[candidates],
+                candidates,
+                torch.full((len(rows),), temperature),
+                torch.stack([seeds[rows], start + 1], 1),
+            )
+            count = result[:, 0]
+            accepted += int(count.sum())
+            emitted = torch.cat([candidates[:, 1:], result[:, 1:]], 1)
+            emitted.scatter_(1, count.unsqueeze(1), result[:, 1:])
+            for offset in range(proposals + 1):
+                take = offset <= count
+                sequences[rows[take], start[take] + 1 + offset] = emitted[take, offset]
+            produced[rows] = start + count + 1
+        self.assertGreater(accepted, sessions)
+        outcomes = sequences[:, 1 : length + 1]
+        weights = torch.tensor([vocab**2, vocab, 1])
+        observed = torch.bincount((outcomes * weights).sum(1), minlength=vocab**3)
+        probabilities = torch.softmax(target.double() / temperature, -1)
+        expected = torch.ones(vocab**3, dtype=torch.double)
+        for code in range(vocab**3):
+            first, second, third = code // vocab**2, code // vocab % vocab, code % vocab
+            expected[code] = (
+                probabilities[0, first]
+                * probabilities[first, second]
+                * probabilities[second, third]
+            )
+        expected *= sessions
+        chi_square = float(((observed.double() - expected) ** 2 / expected).sum())
+        # 63 degrees of freedom; 110 is the upper 1e-4 tail.
+        self.assertLess(chi_square, 110.0)
+
+    def test_strict_export_supports_dynamic_owners_and_rows(self) -> None:
+        generator = torch.Generator().manual_seed(3)
+        logits = torch.randn(4, 16, 32, generator=generator)
+        candidates = torch.randint(0, 32, (4, 16), generator=generator)
+        temperature = torch.tensor([0.0, 0.5, 1.0, 0.9])
+        keys = torch.tensor([[1, 2], [3, 4], [5, 6], [7, 8]])
+        owners = torch.export.Dim("owners", min=1, max=4)
+        width = torch.export.Dim("width", min=3, max=16)
+        verifier = torch.export.export(
+            DFlashOwnerGumbelVerifier(),
+            (logits, candidates, temperature, keys),
+            dynamic_shapes=(
+                {0: owners, 1: width},
+                {0: owners, 1: width},
+                {0: owners},
+                {0: owners},
+            ),
+            strict=True,
+        )
+        rows = {0: torch.export.Dim("rows", min=1, max=64)}
+        row_logits = logits.reshape(64, 32)
+        row_temperature = temperature.repeat_interleave(16)
+        row_keys = torch.stack([torch.arange(64), torch.arange(64) * 3], 1)
+        sampler = torch.export.export(
+            DFlashSampler(),
+            (row_logits, row_temperature, row_keys),
+            dynamic_shapes=(rows, rows, rows),
+            strict=True,
+        )
+        small = (logits[:2, :4], candidates[:2, :4], temperature[:2], keys[:2])
+        torch.testing.assert_close(
+            verifier.module()(*small), verify_owners_gumbel(*small)
+        )
+        torch.testing.assert_close(
+            sampler.module()(row_logits[:5], row_temperature[:5], row_keys[:5]),
+            sample_rows_gumbel(row_logits[:5], row_temperature[:5], row_keys[:5]),
+        )
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
+    def test_dflash2_sampler_exports_and_walks_perturbed_scores(self) -> None:
+        from executorch.examples.models.muse_glimmer.source_transformations import (  # noqa: F401
+            cuda,
+        )
+
+        generator = torch.Generator().manual_seed(4)
+        ids = torch.stack(
+            [torch.randperm(64, generator=generator)[:8] for _ in range(4 * 5)]
+        ).view(4, 5, 8)
+        scores = torch.randn(4, 5, 8, 8, generator=generator)
+        temperature = torch.tensor([0.0, 0.4, 1.0, 0.7])
+        keys = torch.tensor([[9, 3], [8, 0], [7, 30], [6, 12]])
+        owners = torch.export.Dim("owners", min=1, max=4)
+        steps = torch.export.Dim("steps", min=1, max=15)
+        shape = {0: owners, 1: steps}
+        inputs = tuple(t.cuda() for t in (ids, scores, temperature, keys))
+        program = torch.export.export(
+            DFlash2Sampler(),
+            inputs,
+            dynamic_shapes=(shape, shape, {0: owners}, {0: owners}),
+            strict=True,
+        )
+        perturbed = dflash2_gumbel_scores(ids, scores, temperature, keys)
+        expected = torch.empty(4, 5, dtype=torch.long)
+        for owner in range(4):
+            previous = 0
+            for step in range(5):
+                previous = int(perturbed[owner, step, previous].argmax())
+                expected[owner, step] = ids[owner, step, previous]
+        self.assertEqual(program.module()(*inputs).cpu().tolist(), expected.tolist())
+        partial = tuple(t[:2] for t in inputs[:2]) + tuple(t[:2] for t in inputs[2:])
+        self.assertEqual(
+            program.module()(*partial).cpu().tolist(), expected[:2].tolist()
+        )
 
 
 if __name__ == "__main__":

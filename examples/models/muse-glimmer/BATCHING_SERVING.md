@@ -92,9 +92,21 @@ only its length is used to select the first N proposals. Its values are ignored.
 It returns token IDs `[owners, N, K]` and float scores `[owners, N, K, K]`.
 Each proposal is conditioned on the previously selected candidate. MLX walks
 these rows on the host. CUDA keeps both outputs on device and passes them to
-the exported `dflash2_sample_argmax` method. Only the selected token IDs return
-to the host to construct the target verification step. Both backends use greedy
-draft proposals and apply the request's sampling policy during verification.
+the exported `dflash2_sample` method. Only the selected token IDs return
+to the host to construct the target verification step. MLX always uses greedy
+draft proposals and applies the request's sampling policy during verification.
+CUDA does the same for greedy requests and requests with top-k or top-p. For a
+sampled request without them, CUDA derives every token from Gumbel noise keyed
+by the request's seed and position: draft proposals add it to the draft
+scores, verification accepts proposals that equal the target's Gumbel-max
+samples, and target tokens sampled outside verification use the same noise.
+The tokens follow the target distribution and, up to numerical differences in
+the target logits, do not depend on batching or the draft count. Acceptance
+improves when the draft's tempered distribution tracks the target's. A seed
+therefore produces different tokens than with artifacts exported without
+`dflash_verify_gumbel`, which keep rejection sampling. Each drafter exports a
+single sampler, so new DFlash2 artifacts need a runtime that knows
+`dflash2_sample` instead of `dflash2_sample_argmax`.
 CUDA follows the pinned PyTorch CUDA reference's unsorted top-k order. Candidates
 above the unary cutoff appear in token-ID order, followed by candidates at the
 cutoff in token-ID order. A conditional-score tie selects the first maximum in

@@ -711,6 +711,8 @@ class PackedDraftCudaTest(unittest.TestCase):
                 "sample_argmax",
                 "dflash_verify",
                 "dflash_verify_argmax",
+                "dflash_verify_gumbel",
+                "dflash_sample",
             },
         )
         from executorch.backends.cuda.cuda_weight_collector import (
