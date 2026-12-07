@@ -72,6 +72,77 @@ TEST(BundledProgramErrorStatsTest, FloatValuesAreCorrect) {
   EXPECT_DOUBLE_EQ(stats.max_relative_error, 0.5);
 }
 
+TEST(BundledProgramErrorStatsTest, SignedIntegerValuesAreCorrect) {
+  const auto check = [](auto tensor_factory) {
+    const auto expected = tensor_factory.make({3}, {-4, 0, 2});
+    const auto actual = tensor_factory.make({3}, {-2, 0, 4});
+
+    const auto stats =
+        executorch::BUNDLED_PROGRAM_NAMESPACE::compute_tensor_error_stats(
+            actual, expected);
+
+    ASSERT_EQ(stats.status, Error::Ok);
+    EXPECT_DOUBLE_EQ(stats.mean_abs_error, 4.0 / 3.0);
+    EXPECT_DOUBLE_EQ(stats.max_abs_error, 2.0);
+    EXPECT_DOUBLE_EQ(stats.mean_relative_error, 1.0 / 3.0);
+    EXPECT_DOUBLE_EQ(stats.max_relative_error, 0.5);
+  };
+
+  check(TensorFactory<ScalarType::Char>());
+  check(TensorFactory<ScalarType::Short>());
+  check(TensorFactory<ScalarType::Int>());
+}
+
+TEST(BundledProgramErrorStatsTest, MatchingInt32ValuesHaveZeroError) {
+  TensorFactory<ScalarType::Int> tensor_factory;
+  const auto expected = tensor_factory.make({5}, {2, 2, 2, 2, 2});
+  const auto actual = tensor_factory.make({5}, {2, 2, 2, 2, 2});
+
+  const auto stats =
+      executorch::BUNDLED_PROGRAM_NAMESPACE::compute_tensor_error_stats(
+          actual, expected);
+
+  ASSERT_EQ(stats.status, Error::Ok);
+  EXPECT_DOUBLE_EQ(stats.mean_abs_error, 0.0);
+  EXPECT_DOUBLE_EQ(stats.max_abs_error, 0.0);
+  EXPECT_DOUBLE_EQ(stats.mean_relative_error, 0.0);
+  EXPECT_DOUBLE_EQ(stats.max_relative_error, 0.0);
+}
+
+TEST(BundledProgramErrorStatsTest, Int32ValuesAreCorrect) {
+  TensorFactory<ScalarType::Int> tensor_factory;
+  const auto expected = tensor_factory.make({4}, {0, -4, 2, 0});
+  const auto actual = tensor_factory.make({4}, {0, -2, 0, 3});
+
+  const auto stats =
+      executorch::BUNDLED_PROGRAM_NAMESPACE::compute_tensor_error_stats(
+          actual, expected);
+
+  ASSERT_EQ(stats.status, Error::Ok);
+  EXPECT_DOUBLE_EQ(stats.mean_abs_error, 1.75);
+  EXPECT_DOUBLE_EQ(stats.max_abs_error, 3.0);
+  EXPECT_DOUBLE_EQ(stats.mean_relative_error, 0.625);
+  EXPECT_DOUBLE_EQ(stats.max_relative_error, 1.0);
+}
+
+TEST(BundledProgramErrorStatsTest, Int32ExtremesDoNotOverflow) {
+  TensorFactory<ScalarType::Int> tensor_factory;
+  const auto minimum = std::numeric_limits<int32_t>::min();
+  const auto maximum = std::numeric_limits<int32_t>::max();
+  const auto expected = tensor_factory.make({2}, {minimum, maximum});
+  const auto actual = tensor_factory.make({2}, {maximum, minimum});
+
+  const auto stats =
+      executorch::BUNDLED_PROGRAM_NAMESPACE::compute_tensor_error_stats(
+          actual, expected);
+
+  ASSERT_EQ(stats.status, Error::Ok);
+  EXPECT_DOUBLE_EQ(stats.mean_abs_error, 4294967295.0);
+  EXPECT_DOUBLE_EQ(stats.max_abs_error, 4294967295.0);
+  EXPECT_DOUBLE_EQ(stats.mean_relative_error, 4294967295.0 / 2147483648.0);
+  EXPECT_DOUBLE_EQ(stats.max_relative_error, 4294967295.0 / 2147483648.0);
+}
+
 TEST(BundledProgramErrorStatsTest, DifferentFloatLayoutsAreRejected) {
   TensorFactory<ScalarType::Float> tensor_factory;
   const auto expected = tensor_factory.make({2, 2}, {1, 2, 3, 4});
@@ -226,7 +297,7 @@ TEST(BundledProgramErrorStatsTest, HalfNonFiniteMismatchesHaveInfiniteError) {
 }
 
 TEST(BundledProgramErrorStatsTest, UnsupportedDtypeIsRejected) {
-  TensorFactory<ScalarType::Int> tensor_factory;
+  TensorFactory<ScalarType::Long> tensor_factory;
   const auto expected = tensor_factory.make({1}, {1});
   const auto actual = tensor_factory.make({1}, {2});
 
