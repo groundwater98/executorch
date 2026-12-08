@@ -521,4 +521,106 @@ inline uint64_t sample_from_residual(
   return sample_from_residual_in_place(rng, residual, q);
 }
 
+namespace detail {
+inline uint32_t mix32(uint32_t value) {
+  value ^= value >> 16;
+  value *= 0x85ebca6bU;
+  value ^= value >> 13;
+  value *= 0xc2b2ae35U;
+  return value ^ (value >> 16);
+}
+} // namespace detail
+
+// The (seed, position) part of gumbel_noise, shared by a row's tokens. Each
+// seed half keys its own lane; positions and vocabulary IDs fit 32 bits. A
+// row's hash is a bijection of the token.
+struct GumbelRow {
+  GumbelRow(uint64_t seed, int64_t position)
+      : low(detail::mix32(
+            detail::mix32(static_cast<uint32_t>(seed)) ^
+            static_cast<uint32_t>(position))),
+        high(detail::mix32(
+            detail::mix32(static_cast<uint32_t>(seed >> 32) ^ 0x9e3779b9U) ^
+            static_cast<uint32_t>(position))) {}
+  uint32_t bits(uint64_t token) const {
+    return detail::mix32(
+        detail::mix32(low ^ static_cast<uint32_t>(token)) + high);
+  }
+  uint32_t low, high;
+};
+
+// Standard Gumbel noise for a hash: -log(-log(u)) with u = (bits + 0.5) / 2^32,
+// strictly inside (0, 1) and increasing in bits. Upper-half draws use log1p of
+// the exact complement so -log(u) stays accurate near 1.
+inline double gumbel_from_bits(uint32_t bits) {
+  constexpr double kScale = 1.0 / 4294967296.0;
+  const double exponential = bits < 0x80000000U
+      ? -std::log((static_cast<double>(bits) + 0.5) * kScale)
+      : -std::log1p(-(4294967296.0 - static_cast<double>(bits) - 0.5) * kScale);
+  return -std::log(exponential);
+}
+
+// Standard Gumbel noise keyed by a seed, an absolute position and a token.
+// Drafts and targets that read the same noise sample coupled Gumbel-max
+// tokens.
+inline double gumbel_noise(uint64_t seed, int64_t position, uint64_t token) {
+  return gumbel_from_bits(GumbelRow(seed, position).bits(token));
+}
+
+// Upper bound of gumbel_noise: u never exceeds (2^32 - 0.5) / 2^32, so the
+// noise stays below 33 ln 2 ~= 22.87.
+inline constexpr double kGumbelNoiseMax = 23.0;
+
+namespace detail {
+// Upper bounds of gumbel_from_bits over each block of 2^20 hash values.
+inline const std::array<double, 4096>& gumbel_block_bounds() {
+  static const auto bounds = [] {
+    std::array<double, 4096> result{};
+    for (int block = 0; block < 4095; ++block) {
+      result[block] = -std::log(-std::log((block + 1) / 4096.0)) + 1e-9;
+    }
+    result[4095] = kGumbelNoiseMax;
+    return result;
+  }();
+  return bounds;
+}
+} // namespace detail
+
+// The Gumbel-max token argmax(values / temperature + noise): a sample of
+// softmax(values / temperature) up to the 32-bit uniform grid, which never
+// draws tokens more than about 26 * temperature below the maximum. Scores are
+// centered at the maximum. A token computes its noise only when an upper bound
+// on its hash block's noise lets it win, so most cost one integer hash.
+inline uint64_t gumbel_argmax(
+    const float* values,
+    int64_t size,
+    double temperature,
+    uint64_t seed,
+    int64_t position) {
+  const GumbelRow row(seed, position);
+  const auto& bounds = detail::gumbel_block_bounds();
+  const uint64_t top = argmax_index(values, size);
+  const double maximum = values[top];
+  uint64_t best_token = top;
+  double best = gumbel_from_bits(row.bits(top));
+  for (int64_t token = 0; token < size; ++token) {
+    const double centered = (values[token] - maximum) / temperature;
+    if (centered + kGumbelNoiseMax < best ||
+        token == static_cast<int64_t>(top)) {
+      continue;
+    }
+    const uint32_t bits = row.bits(token);
+    if (centered + bounds[bits >> 20] < best) {
+      continue;
+    }
+    const double score = centered + gumbel_from_bits(bits);
+    if (score > best ||
+        (score == best && static_cast<uint64_t>(token) < best_token)) {
+      best = score;
+      best_token = static_cast<uint64_t>(token);
+    }
+  }
+  return best_token;
+}
+
 } // namespace muse_glimmer

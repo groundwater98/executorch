@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <limits>
 #include <numeric>
 #include <random>
 #include <vector>
@@ -481,6 +482,187 @@ bool test_dflash2_invalid_candidates() {
   return true;
 }
 
+bool test_gumbel_noise_statistics_and_keys() {
+  constexpr int kTokens = 1 << 18;
+  double sum = 0.0, squares = 0.0;
+  std::vector<double> noise(kTokens);
+  for (int token = 0; token < kTokens; ++token) {
+    noise[token] = muse_glimmer::gumbel_noise(~6ULL, 123, token);
+    if (!std::isfinite(noise[token]) ||
+        noise[token] > muse_glimmer::kGumbelNoiseMax) {
+      return false;
+    }
+    sum += noise[token];
+    squares += noise[token] * noise[token];
+  }
+  const double mean = sum / kTokens;
+  const double variance = squares / kTokens - mean * mean;
+  if (std::abs(mean - 0.5772) > 0.01 ||
+      std::abs(variance - 1.6449340668482264) > 0.03) {
+    return false;
+  }
+  // Rows of other positions, other seeds, seeds whose halves would fold to one
+  // 32-bit key, and seeds differing only in the high half must differ.
+  auto shared = [](uint64_t a, int64_t p, uint64_t b, int64_t q) {
+    int equal = 0;
+    for (int token = 0; token < kTokens; ++token) {
+      equal += muse_glimmer::gumbel_noise(a, p, token) ==
+          muse_glimmer::gumbel_noise(b, q, token);
+    }
+    return equal;
+  };
+  return shared(~6ULL, 123, ~6ULL, 124) <= 4 &&
+      shared(~6ULL, 123, ~5ULL, 123) <= 4 &&
+      shared(0, 5, 0x1514e28b7ULL, 5) <= 4 &&
+      shared(7, 5, 7 | (1ULL << 40), 5) <= 4;
+}
+
+bool test_gumbel_argmax_matches_brute_force_and_samples() {
+  std::mt19937 rng(9);
+  std::normal_distribution<float> normal(0.0f, 3.0f);
+  for (const double temperature : {1e-7, 0.3, 1.0, 1.7}) {
+    std::vector<float> logits(4096);
+    for (auto& value : logits) {
+      value = normal(rng);
+    }
+    for (int position = 0; position < 64; ++position) {
+      const double maximum = *std::max_element(logits.begin(), logits.end());
+      uint64_t expected = 0;
+      double best = -std::numeric_limits<double>::infinity();
+      for (size_t token = 0; token < logits.size(); ++token) {
+        const double score = (logits[token] - maximum) / temperature +
+            muse_glimmer::gumbel_noise(17, position, token);
+        if (score > best) {
+          best = score;
+          expected = token;
+        }
+      }
+      if (muse_glimmer::gumbel_argmax(
+              logits.data(), logits.size(), temperature, 17, position) !=
+          expected) {
+        return false;
+      }
+    }
+  }
+  // Ties of large logits at a tiny temperature still sample uniformly.
+  const std::vector<float> tied{100.0f, 100.0f};
+  int ones = 0;
+  for (uint64_t seed = 0; seed < 4000; ++seed) {
+    ones += muse_glimmer::gumbel_argmax(tied.data(), 2, 1e-7, seed, 3);
+  }
+  if (std::abs(ones / 4000.0 - 0.5) > 0.03) {
+    return false;
+  }
+  const std::vector<float> logits{1.0f, 0.2f, -0.7f, 2.1f};
+  const double temperature = 0.8;
+  std::vector<double> expected(logits.size());
+  double total = 0.0;
+  for (size_t token = 0; token < logits.size(); ++token) {
+    expected[token] = std::exp(logits[token] / temperature);
+    total += expected[token];
+  }
+  std::vector<int> counts(logits.size());
+  constexpr int kDraws = 40000;
+  for (int position = 0; position < kDraws; ++position) {
+    ++counts[muse_glimmer::gumbel_argmax(
+        logits.data(), logits.size(), temperature, 5, position)];
+  }
+  for (size_t token = 0; token < logits.size(); ++token) {
+    const double p = expected[token] / total;
+    if (std::abs(counts[token] / static_cast<double>(kDraws) - p) >
+        5 * std::sqrt(p * (1 - p) / kDraws)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+bool test_dflash2_gumbel_path_walks_perturbed_scores() {
+  constexpr int64_t kSteps = 5, kTopK = 4, kVocab = 32;
+  std::mt19937 rng(11);
+  std::normal_distribution<float> normal(0.0f, 2.0f);
+  std::vector<int64_t> ids(kSteps * kTopK);
+  for (int64_t step = 0; step < kSteps; ++step) {
+    for (int64_t k = 0; k < kTopK; ++k) {
+      ids[step * kTopK + k] = (step * 7 + k * 3) % kVocab;
+    }
+  }
+  std::vector<float> scores(kSteps * kTopK * kTopK);
+  for (auto& score : scores) {
+    score = normal(rng);
+  }
+  std::vector<uint64_t> candidates(kSteps + 1, 0);
+  if (!muse_glimmer::sample_dflash2_gumbel_path(
+          ids.data(),
+          scores.data(),
+          kSteps,
+          kTopK,
+          kVocab,
+          0.6,
+          99,
+          40,
+          candidates)) {
+    return false;
+  }
+  int64_t previous = 0;
+  for (int64_t step = 0; step < kSteps; ++step) {
+    int64_t selected = 0;
+    double best = -std::numeric_limits<double>::infinity();
+    for (int64_t k = 0; k < kTopK; ++k) {
+      const float* row = scores.data() + (step * kTopK + previous) * kTopK;
+      const double score =
+          (row[k] - *std::max_element(row, row + kTopK)) / 0.6 +
+          muse_glimmer::gumbel_noise(99, 40 + step, ids[step * kTopK + k]);
+      if (score > best) {
+        best = score;
+        selected = k;
+      }
+    }
+    if (candidates[step + 1] !=
+        static_cast<uint64_t>(ids[step * kTopK + selected])) {
+      return false;
+    }
+    previous = selected;
+  }
+  std::vector<uint64_t> unused(kSteps + 1, 0);
+  if (muse_glimmer::sample_dflash2_gumbel_path(
+          ids.data(),
+          scores.data(),
+          kSteps,
+          kTopK,
+          kVocab,
+          0.0,
+          99,
+          40,
+          unused)) {
+    return false;
+  }
+  // Only the walked predecessor rows must be finite.
+  auto with_nan = [&](int64_t step, int64_t predecessor) {
+    auto bad = scores;
+    bad[(step * kTopK + predecessor) * kTopK] = std::nanf("");
+    std::vector<uint64_t> out(kSteps + 1, 0);
+    return muse_glimmer::sample_dflash2_gumbel_path(
+               ids.data(),
+               bad.data(),
+               kSteps,
+               kTopK,
+               kVocab,
+               0.6,
+               99,
+               40,
+               out) &&
+        out == candidates;
+  };
+  int64_t walked = 0;
+  for (int64_t k = 0; k < kTopK; ++k) {
+    if (ids[k] == static_cast<int64_t>(candidates[1])) {
+      walked = k;
+    }
+  }
+  return !with_nan(1, walked) && with_nan(1, (walked + 1) % kTopK);
+}
+
 } // namespace
 
 int main() {
@@ -512,6 +694,12 @@ int main() {
       {"matches_full_sort_reference", test_matches_full_sort_reference},
       {"partition_top_p_matches_full_sort_reference",
        test_partition_top_p_matches_full_sort_reference},
+      {"gumbel_noise_statistics_and_keys",
+       test_gumbel_noise_statistics_and_keys},
+      {"gumbel_argmax_matches_brute_force_and_samples",
+       test_gumbel_argmax_matches_brute_force_and_samples},
+      {"dflash2_gumbel_path_walks_perturbed_scores",
+       test_dflash2_gumbel_path_walks_perturbed_scores},
   };
 
   for (const auto& test : tests) {

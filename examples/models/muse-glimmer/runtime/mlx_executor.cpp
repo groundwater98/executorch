@@ -56,6 +56,14 @@ std::mt19937 draw_rng(uint64_t seed, batching::Position position, int purpose) {
       static_cast<uint32_t>(value), static_cast<uint32_t>(value >> 32)};
   return std::mt19937(words);
 }
+
+// A sampled policy without top-k or top-p, whose draft proposals and target
+// draws share Gumbel noise.
+bool coupled(const batching::SamplingParams& params, int64_t vocab_size) {
+  return std::isfinite(params.temperature) && params.temperature > 0 &&
+      !(params.top_k > 0 && params.top_k < vocab_size) &&
+      !(params.top_p > 0 && params.top_p < 1);
+}
 } // namespace
 
 struct MuseGlimmerMLXExecutor::DFlash {
@@ -444,7 +452,7 @@ bool MuseGlimmerMLXExecutor::initialize() {
     if (dflash_) {
       ET_LOG(
           Info,
-          "Muse Glimmer %s: draft block %d, up to %d greedy proposals per round",
+          "Muse Glimmer %s: draft block %d, up to %d proposals per round",
           dflash_->selector_top_k ? "DFlash2" : "DFlash",
           dflash_->block,
           dflash_->verify_block - 1);
@@ -674,7 +682,18 @@ std::optional<batching::Token> MuseGlimmerMLXExecutor::sample_row(
         })) {
       return std::nullopt;
     }
-    if (draft || params.temperature == 0) {
+    if (params.temperature == 0) {
+      return muse_glimmer::argmax_index(values, spec_->vocab_size);
+    }
+    if (coupled(params, spec_->vocab_size)) {
+      return muse_glimmer::gumbel_argmax(
+          values,
+          spec_->vocab_size,
+          params.temperature,
+          it->second.seed,
+          prediction_position);
+    }
+    if (draft) {
       return muse_glimmer::argmax_index(values, spec_->vocab_size);
     }
     const auto p = muse_glimmer::sampling_probabilities(
@@ -848,12 +867,30 @@ bool MuseGlimmerMLXExecutor::draft(
     if (verification) {
       auto block =
           std::make_shared<std::vector<batching::Token>>(v, anchors[i]);
-      if (k) {
+      if (!state.sampling) {
+        return false;
+      }
+      const auto& params = *state.sampling;
+      if (k && coupled(params, spec_->vocab_size)) {
+        // Step n proposes the token at position ends[i] + 1 + n.
+        if (!muse_glimmer::sample_dflash2_gumbel_path(
+                candidate_ids + i * proposals * k,
+                candidate_scores + i * proposals * k * k,
+                v - 1,
+                k,
+                spec_->vocab_size,
+                params.temperature,
+                state.seed,
+                ends[i] + 1,
+                *block)) {
+          return false;
+        }
+      } else if (k) {
         std::vector<std::vector<float>> probabilities;
         muse_glimmer::SamplingWorkspace workspace;
         auto rng = draw_rng(state.seed, ends[i], 1);
-        // Preserve the existing greedy proposal policy: verification below
-        // accepts against a point-mass draft distribution.
+        // Greedy proposals: verification below accepts against a point-mass
+        // draft distribution.
         if (!muse_glimmer::sample_dflash2_path(
                 rng,
                 candidate_ids + i * proposals * k,
@@ -952,8 +989,8 @@ bool MuseGlimmerMLXExecutor::speculate(
         }
         const auto token = prediction->tokens.front();
         const int position = input.position + j + 1;
-        // For a greedy draft, matching a target draw accepts with p(proposal).
-        // Reuse its per-position RNG so batching/chunking cannot change draws.
+        // Target draws derive from (seed, position), so batching and chunking
+        // cannot change them; a proposal is accepted when it equals the draw.
         output.push_back(token);
         if (j + 1 < b && token == block[j + 1]) {
           continue;

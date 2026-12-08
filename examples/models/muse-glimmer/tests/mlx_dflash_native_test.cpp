@@ -223,7 +223,7 @@ void check_temperature(
     }
     std::array<std::array<int, 3>, 5> counts{};
     std::array<int, 5> draws{};
-    int rejections = 0;
+    int rejections = 0, full_accepts = 0;
     for (int trial = 0; trial < trials; trial += 4) {
       std::vector<b::SessionId> sessions;
       b::BatchInput batch;
@@ -264,7 +264,14 @@ void check_temperature(
           ++counts[position][token - 7];
           ++draws[position];
         }
-        if (speculative) {
+        // Unfiltered sampling couples proposals to the target's draws, so only
+        // filtered variants keep greedy proposals. At T = 0.1 greedy and
+        // coupled proposals both nearly always match, so only variant 0
+        // measures coupling.
+        if (speculative && variant == 0) {
+          rejections += tokens.size() < maximum;
+          full_accepts += tokens.size() == maximum;
+        } else if (speculative && variant != 3) {
           for (size_t position = input_anchor ? 0 : 1;
                position + 1 < tokens.size();
                ++position) {
@@ -281,10 +288,18 @@ void check_temperature(
         executor->close_session(sessions[owner]);
       }
     }
-    if (speculative && variant != 3) {
+    if (speculative && (variant == 1 || variant == 2)) {
       require(
           draws[maximum - 1] > 50 && rejections > 50,
           "temperature test missed acceptance or rejection");
+    }
+    // The controlled draft nearly matches the target's distribution, so
+    // coupled proposals are fully accepted far more often than greedy ones
+    // (about 0.13), while rejections still exercise corrections.
+    if (speculative && variant == 0) {
+      require(
+          full_accepts > trials * 3 / 4 && rejections > 20,
+          "unfiltered sampling did not couple the draft to the target");
     }
     // Constant target logits make every reached position independently have p,
     // including anchors, later rejection corrections, and all-accepted bonuses.
@@ -306,7 +321,8 @@ void check_temperature(
               << " input_anchor=" << input_anchor << " variant=" << variant
               << " anchor_counts=" << counts[0][0] << ',' << counts[0][1] << ','
               << counts[0][2] << " bonuses=" << draws[maximum - 1]
-              << " first_rejections=" << rejections << '\n';
+              << " rejections=" << rejections
+              << " full_accepts=" << full_accepts << '\n';
   }
 }
 
@@ -314,8 +330,9 @@ void check_sampling_schedules(const std::string& path) {
   for (int filter = 0; filter < 3; ++filter) {
     for (uint64_t seed : {0, 1, 42, 123}) {
       Tokens expected;
-      for (int schedule = 0; schedule < 4; ++schedule) {
-        auto executor = create(path, 3);
+      // Schedules 4 and 5 repeat schedule 0 with one and two proposals.
+      for (int schedule = 0; schedule < 6; ++schedule) {
+        auto executor = create(path, schedule >= 4 ? schedule - 3 : 3);
         const auto sid = executor->open_session();
         require(sid.has_value(), "sampling schedule session failed");
         b::SamplingParams sampling;
@@ -371,7 +388,7 @@ void check_sampling_schedules(const std::string& path) {
           }
           require(
               generated == expected,
-              "seeded continuation depends on batching or prompt chunking");
+              "seeded continuation depends on batching, chunking or draft count");
         }
       }
     }
